@@ -617,7 +617,7 @@ def build(path, p: PrintParams, page: PageOpts) -> Job:
         if specs[i][0] == "White underbase":                       # a solid, never screened
             t = np.where(_to_grid(plane(i), W, H, 0) > 0.5, 1.0, 0.0).astype(np.float32)
         if p.render == "screen":
-            d = mask_to_path(ht._screen(t, cell_px, ang, table, p.shape, stamp), tp, fast=p.draft)
+            d = mask_to_path(ht._screen(t, cell_px, ang, table, p.shape, stamp), tp, fast=p.draft, edge=True)   # (ink at the picture's edge is outlined along it)
             body = (f'<g transform="translate({ax:.3f} {ay:.3f}) scale({px_mm:.6f})">'
                     f'<path fill-rule="evenodd" d="{d}"/></g>') if d else ""
             return body, d.count("M")
