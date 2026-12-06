@@ -240,12 +240,21 @@ def test_picked_colours_are_exactly_the_inks(tmp_path):
         assert len(job.plates) == 2
 
 
-def test_keep_solid_prints_flat_areas_as_vector(tmp_path):
+def test_snap_to_flat_colours_makes_solid_areas_and_blends_the_edges(tmp_path):
     f = _mix_image(tmp_path / "m.png")
-    base = pr.PrintParams(method="spot", kind="photo", inks=3)
-    dots = pr.build(f, base, pg.PageOpts())
-    solid = pr.build(f, pr.PrintParams(method="spot", kind="photo", inks=3, keep_solid=True), pg.PageOpts())
-    assert sum(len(p.body) for p in solid.plates) < sum(len(p.body) for p in dots.plates)
+    base = dict(method="spot", kind="photo", inks=3, render="dither")
+    soft = pr.build(f, pr.PrintParams(**base), pg.PageOpts())
+    flat = pr.build(f, pr.PrintParams(**base, flat=True, flat_snap=1.0, flat_blend=2.0), pg.PageOpts())
+    hard = pr.build(f, pr.PrintParams(**base, flat=True, flat_snap=1.0, flat_blend=0.0), pg.PageOpts())
+    assert len(flat.plates) == len(soft.plates) == len(hard.plates)
+    size = lambda j: sum(len(p.body) for p in j.plates)
+    assert size(hard) != size(soft)                                   # flat areas replaced the dot mixes
+    assert size(flat) != size(hard)                                   # and a blend band keeps some dots at the borders
+
+
+def test_old_keep_solid_settings_are_ignored():
+    p = pr.coerce_print({"method": "spot", "keep_solid": True, "solid_detect": 0.3})
+    assert p.flat is False
 
 
 def _bolt(path):

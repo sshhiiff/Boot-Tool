@@ -77,8 +77,9 @@ class PrintParams:
     dark_invert: bool = False       # swap the dark and empty areas so it looks the same on the garment
     outline_mm: float = 5.0         # ink margin grown round the design when inverted
     underbase: bool = False         # extra first plate (white) cut to the printed shape
-    keep_solid: bool = False        # spot photo: flat areas of an ink stay solid instead of turning into dots
-    solid_detect: float = 0.5       # 0 strict .. 1 loose: how readily an area counts as flat
+    flat: bool = False              # spot photo: snap the picture to its flat ink colours, dots only where they meet
+    flat_snap: float = 0.5          # 0 only already-flat areas .. 1 everything becomes flat
+    flat_blend: float = 2.0         # mm: width of the dot fade where two flat colours meet (0 = hard edge)
     stamp: tuple = ()               # 256 ints for shape == "custom"
 
 
@@ -87,7 +88,7 @@ _BOUNDS = {
     "lpi": (5.0, 100.0), "angle": (0.0, 90.0), "ppi": (72.0, 1200.0), "edge": (0.0, 2.0),
     "dither_size": (0.1, 2.0), "pattern_size": (3.0, 40.0), "contrast": (0.3, 3.0), "brightness": (-0.5, 0.5),
     "smoothing": (0.0, 6.0), "black_amount": (0.0, 1.0), "inks": (1, MAX_INKS),
-    "trap": (0.0, 1.0), "speckle": (0, 100), "smooth": (0.0, 2.0), "solid_detect": (0.0, 1.0), "outline_mm": (0.0, 30.0),
+    "trap": (0.0, 1.0), "speckle": (0, 100), "smooth": (0.0, 2.0), "flat_snap": (0.0, 1.0), "flat_blend": (0.0, 10.0), "outline_mm": (0.0, 30.0),
 }
 _CHOICES = {"method": {"one", "cmyk", "spot"}, "kind": {"flat", "photo"},
             "render": {"screen", "dither"}, "shape": set(ht.SHAPES), "dither": set(DITHERS),
@@ -322,24 +323,46 @@ def _work(rgb: np.ndarray, W: int, H: int, max_px: int | None = None) -> np.ndar
     return rgb
 
 
-def _solid_masks(lab, cen, planes, detect: float):
-    """Per ink: pixels that are flat (no texture around them) and sit on that ink's colour."""
-    d = float(min(max(detect, 0.0), 1.0))
-    k9 = np.ones((9, 9), np.uint8)
-    rng = sum(cv2.dilate(lab[..., c], k9) - cv2.erode(lab[..., c], k9) for c in range(3))
-    dist = np.stack([np.linalg.norm(lab - c, axis=2) for c in cen])
-    win = dist.argmin(0)
-    core = ((rng < 4 + 20 * d) & (dist.min(0) < 12 + 20 * d)).astype(np.uint8)
-    core = cv2.morphologyEx(core, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-    grown = cv2.dilate(core, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))).astype(bool)
+def _flatten(wn: list, k: int, mm_px: float, blend_mm: float, snap: float) -> list:
+    """Colour quantisation for spot photos. wn: every colour's normalised weight (the k inks, then the paper if
+    there is one). Each pixel that is mostly one colour becomes 100% of that ink: a solid area. Where two colours
+    meet, the lighter one stays solid underneath and the darker one's dots grow over it across a band about
+    blend_mm wide, so the fade has no holes and no hard line."""
+    st = np.stack(wn)
+    n, h, w = st.shape
+    label = st.argmax(0)
+    e = np.clip((st.max(0) - 0.85 * (1.0 - snap)) / 0.1, 0.0, 1.0)            # how flat this pixel's neighbourhood is
+    sigma = max(0.0, blend_mm) / max(mm_px, 1e-6) / 2.0                         # the fade is about 4 sigma wide
+    b = np.empty_like(st)
+    ds = max(1, int(sigma / 3.0)) if sigma >= 0.5 else 1
+    for j in range(n):
+        m = (label == j).astype(np.float32)
+        if sigma >= 0.5:
+            if ds > 1:
+                m = cv2.resize(m, (max(1, w // ds), max(1, h // ds)), interpolation=cv2.INTER_AREA)
+            m = cv2.GaussianBlur(m, (0, 0), sigma / ds)
+            if ds > 1:
+                m = cv2.resize(m, (w, h), interpolation=cv2.INTER_LINEAR)
+        b[j] = m
+    t1 = b.argmax(0)
+    w1 = np.take_along_axis(b, t1[None], 0)[0]
+    np.put_along_axis(b, t1[None], -1.0, 0)
+    t2 = b.argmax(0)
+    w2 = np.maximum(np.take_along_axis(b, t2[None], 0)[0], 0.0)
+    r1, r2 = np.where(t1 >= k, -1, t1), np.where(t2 >= k, -1, t2)               # print order: the paper is under everything
+    first_hi = r1 > r2
+    hi, lo = np.where(first_hi, t1, t2), np.where(first_hi, t2, t1)
+    whi, wlo = np.where(first_hi, w1, w2), np.where(first_hi, w2, w1)
+    r = whi / np.maximum(whi + wlo, 1e-6)                                       # share of the darker colour
+    full = r > 0.9
     out = []
-    for i, pl in enumerate(planes):
-        m = (core.astype(bool) | (grown & (pl > 0.5))) & (win == i)
-        out.append(m)
-    return np.stack(out)
+    for i in range(k):
+        s_i = np.where(hi == i, np.where(full, 1.0, r), 0.0) + np.where((lo == i) & ~full, 1.0, 0.0)
+        out.append((e * s_i + (1.0 - e) * st[i]).astype(np.float32))
+    return out
 
 
-def _spot_planes(work: np.ndarray, p: PrintParams):
+def _spot_planes(work: np.ndarray, p: PrintParams, mm_px: float = 0.1):
     """Soft colour matching: each ink's plane is how close each pixel is to that ink."""
     lab = cv2.cvtColor(work.astype(np.float32) / 255, cv2.COLOR_RGB2Lab)
     paper = None
@@ -377,6 +400,8 @@ def _spot_planes(work: np.ndarray, p: PrintParams):
     ws = [np.exp(-((lab - c) ** 2).sum(2) / (2 * sigma ** 2)).astype(np.float32) + 1e-6 for c in cents]
     tot = np.sum(ws, axis=0)
     planes = [w_ / tot for w_ in ws[:k]]
+    if p.flat:
+        planes = _flatten([w_ / tot for w_ in ws], k, mm_px, p.flat_blend, p.flat_snap)
     if paper is not None:                       # pixels that are paper print nothing, however pale the lightest ink
         t = np.clip((np.linalg.norm(lab - paper, axis=2) - 3.0) / 6.0, 0, 1)
         keep = (t * t * (3 - 2 * t)).astype(np.float32)
@@ -393,11 +418,7 @@ def _spot_planes(work: np.ndarray, p: PrintParams):
         name = p.names[i] if i < len(p.names) and p.names[i] else auto_name
         names.append(name)
         pal.append({"hex": _hex(final[i]), "auto_hex": _hex(autos[i]), "name": name, "auto_name": auto_name})
-    solid = _solid_masks(lab, cen, planes, p.solid_detect) if p.keep_solid else None
-    if solid is not None:
-        any_solid = np.any(solid, axis=0)
-        planes = [pl * (~any_solid) for pl in planes]                    # solid areas are drawn as vector, not dots
-    return planes, pal, (_hex(to_rgb(paper)) if paper is not None else None), solid
+    return planes, pal, (_hex(to_rgb(paper)) if paper is not None else None)
 
 
 def _angle(p: PrintParams, i: int, default: float) -> float:
@@ -468,11 +489,10 @@ def _plate_specs(rgb: np.ndarray, p: PrintParams, W: int, H: int, aw: float = 0.
     work = _work(rgb, W, H, SPOT_WORK_PX)
     if lut is not None:
         work = cv2.LUT(work, lut)
-    planes, pal, paper, solid = _spot_planes(work, p)
+    planes, pal, paper = _spot_planes(work, p, aw / work.shape[1])
     specs = [(pal[i]["name"], pal[i]["hex"], _angle(p, i, DEFAULT_ANGLES[i % len(DEFAULT_ANGLES)]))
              for i in range(len(planes))]
     fn = lambda i: planes[i]
-    fn.solid = (solid, work.shape[1], work.shape[0]) if solid is not None else None
     return specs, fn, {"palette": pal, "paper": paper}
 
 
@@ -591,19 +611,6 @@ def build(path, p: PrintParams, page: PageOpts) -> Job:
     info.update(extra)
     total = 0
 
-    solid = getattr(plane, "solid", None)
-
-    def solid_body(i):
-        """Flat areas of ink i as clean vector shapes, in page millimetres."""
-        if not solid:
-            return "", 0
-        masks, sw, sh = solid
-        if not masks[i].any():
-            return "", 0
-        sd = mask_to_path(masks[i], Params(speckle=0, smooth_sigma=0.6, epsilon=0.8, corner_deg=125.0, precision=1), fast=p.draft)
-        return ((f'<g transform="translate({ax:.3f} {ay:.3f}) scale({aw / sw:.6f} {ah / sh:.6f})">'
-                 f'<path fill-rule="evenodd" d="{sd}"/></g>') if sd else ""), sd.count("M")
-
     def one(i):
         name, ink, ang = specs[i]
         t = ht._tone(np.clip(_to_grid(plane(i), W, H, p.smoothing), 0, 1), p)
@@ -613,13 +620,11 @@ def build(path, p: PrintParams, page: PageOpts) -> Job:
             d = mask_to_path(ht._screen(t, cell_px, ang, table, p.shape, stamp), tp, fast=p.draft)
             body = (f'<g transform="translate({ax:.3f} {ay:.3f}) scale({px_mm:.6f})">'
                     f'<path fill-rule="evenodd" d="{d}"/></g>') if d else ""
-            sb, sn = solid_body(i)
-            return body + sb, d.count("M") + sn
+            return body, d.count("M")
         d, n = runs_path(dither_mask(t, p.dither, i, serp))
         body = (f'<g transform="translate({ax:.3f} {ay:.3f}) scale({aw / W:.6f} {ah / H:.6f})">'
                 f'<path d="{d}"/></g>') if d else ""
-        sb, sn = solid_body(i)
-        return body + sb, n + sn
+        return body, n
 
     results = _parallel(one, len(specs)) if (p.render == "screen" and len(specs) > 1) else [one(i) for i in range(len(specs))]
     for (name, ink, ang), (body, n) in zip(specs, results):

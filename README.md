@@ -114,5 +114,5 @@ halftones. Downloads are always full quality.
 
 **New in 0.7**
 - **Eyedropper** (Print, Spot colour): set *Ink colours* to *Pick from image*, or click the ⌖ beside any ink, then click the original to choose that ink. Sample 1 px, 5×5 or 11×11; **+ Pick another ink** adds up to 10; Esc finishes. The picture is separated using exactly your inks.
-- **Keep solid areas solid** (Print, Spot photo): flat areas of an ink print as clean vector instead of dots; the *Solid detection* slider sets how readily an area counts as flat.
+- **Snap to flat colours** (Print, Spot photo, Screen halftone or Dither): limits the picture to its inks, so each area prints as a solid colour, with dots only where two colours meet. *Snap strength* sets how much of the picture becomes flat; *Blend between colours* sets how wide the dot fade is (0 = hard edge). The number of colours is *Number of inks*.
 - **Editable file name**: click the name in the header; it names downloads, the library item and Compose exports.

@@ -531,8 +531,11 @@ function inkListBox() {
     if (!o.picked) b.append(mkSlider({k: "inks", l: "Number of inks", min: 1, max: 10, step: 1, f: v => `${v} of 10`, h: photo ? "Up to 10 plates. Change an ink's colour and the photo is separated using your colour." : "Up to 10 plates. The paper colour is never printed."}));
     b.append(mkChecks({list: [{k: "paper", l: "Detect paper colour (not printed)"}]}));
     if (o.kind === "photo" && o.method === "spot") {
-      b.append(mkChecks({list: [{k: "keep_solid", l: "Keep solid areas solid"}]}));
-      if (o.keep_solid) b.append(mkSlider({k: "solid_detect", l: "Solid detection", min: 0, max: 1, step: .05, f: v => v < .34 ? "strict" : v > .66 ? "loose" : "medium", ends: ["strict", "loose"], h: "How readily a flat area counts as solid. Solid areas print as clean vector instead of dots; the rest stays halftone."}));
+      b.append(mkChecks({list: [{k: "flat", l: "Snap to flat colours"}]}));
+      if (o.flat) {
+        b.append(mkSlider({k: "flat_snap", l: "Snap strength", min: 0, max: 1, step: .05, f: v => v < .34 ? "only flat areas" : v > .66 ? "everything" : "medium", ends: ["only flat areas", "everything"], h: "How much of the picture becomes flat, solid colour. Low keeps real gradients as dots."}));
+        b.append(mkSlider({k: "flat_blend", l: "Blend between colours", min: 0, max: 10, step: .25, f: v => v <= 0 ? "hard edge" : v.toFixed(1) + " mm", ends: ["hard edge", "long fade"], h: "Width of the dot fade where two flat colours meet. The number of colours is the Number of inks above."}));
+      }
     }
     const wrap = el("div"); b.append(wrap);
     const fill = () => {
